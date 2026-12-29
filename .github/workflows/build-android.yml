@@ -1,6 +1,11 @@
 name: Build Android APK & Web
 
 on:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'mobile/**'
+      - '.github/workflows/build-android.yml'
   push:
     branches: [ main ]
     paths:
