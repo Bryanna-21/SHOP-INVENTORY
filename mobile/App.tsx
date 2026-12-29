@@ -32,6 +32,8 @@ import {
   saveSettings,
   syncWithServer,
 } from './src/storage';
+import { Animated } from 'react-native';
+import { usePressScale, useReducedMotion, useTabEntrance } from './src/motion';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>('scan');
@@ -60,6 +62,10 @@ export default function App() {
 
   const isWeb = Platform.OS === 'web';
   const isDark = settings.theme === 'dark';
+  const reducedMotion = useReducedMotion();
+  const tabMotion = useTabEntrance(activeTab, reducedMotion);
+  const cashPress = usePressScale(reducedMotion);
+  const promptPress = usePressScale(reducedMotion);
 
   const colors = useMemo(
     () =>
@@ -323,7 +329,7 @@ export default function App() {
 
       {/* TAB 1: SCAN & PAY */}
       {activeTab === 'scan' && (
-        <View style={styles.flexOne}>
+        <Animated.View style={[styles.flexOne, tabMotion]}>
           {isWeb ? (
             <View style={[styles.webScannerBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
               <Text style={{ color: colors.muted, fontSize: 12, marginBottom: 6 }}>
