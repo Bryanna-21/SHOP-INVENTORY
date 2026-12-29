@@ -81,13 +81,6 @@ jobs:
             npx expo prebuild --platform android --non-interactive
           fi
 
-      - name: Align Kotlin with Compose compiler
-        run: |
-          if grep -RIl "1.9.24" android --include="*.gradle" --include="*.gradle.kts" --include="*.properties" | xargs -r sed -i "s/1.9.24/1.9.25/g"; then
-            echo "Updated Kotlin references to 1.9.25"
-          fi
-          grep -R "1.9.24" android --include="*.gradle" --include="*.gradle.kts" --include="*.properties" && exit 1 || true
-
       - name: Build Android debug APK
         env:
           EXPO_PUBLIC_API_URL: ${{ github.event.inputs.api_url }}
