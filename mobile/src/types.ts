@@ -10,7 +10,7 @@ export interface CartItem extends Product {
   qty: number;
 }
 
-export type PaymentMethod = 'CASH' | 'MPESA_STK' | 'MPESA_TILL';
+export type PaymentMethod = 'CASH' | 'PROMPT' | 'MANUAL_REF';
 
 export type SettlementStatus =
   | 'CONFIRMED_LOCAL'
