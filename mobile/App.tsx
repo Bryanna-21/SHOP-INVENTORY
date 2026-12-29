@@ -642,6 +642,8 @@ export default function App() {
         </ScrollView>
       )}
 
+      </Animated.View>
+
       {/* 3-TAB BOTTOM NAV */}
       <View style={[styles.bottomNav, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
         {(['scan', 'sales', 'settings'] as TabKey[]).map((tab) => {
