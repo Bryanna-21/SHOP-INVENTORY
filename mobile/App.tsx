@@ -642,7 +642,6 @@ export default function App() {
         </ScrollView>
       )}
 
-      </Animated.View>
 
       {/* 3-TAB BOTTOM NAV */}
       <View style={[styles.bottomNav, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
@@ -767,6 +766,7 @@ export default function App() {
         </View>
       </Modal>
     </SafeAreaView>
+      </Animated.View>
   );
 }
 
