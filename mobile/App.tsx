@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   StyleSheet,
   Text,
@@ -8,18 +8,35 @@ import {
   Modal,
   TextInput,
   SafeAreaView,
+  Platform,
   Alert,
 } from 'react-native';
 import { CameraView, useCameraPermissions, BarcodeScanningResult } from 'expo-camera';
 import { StatusBar } from 'expo-status-bar';
-import { LOCAL_CATALOG } from './src/catalog';
-import { CartItem, Product, ThemeMode } from './src/types';
+import { CartItem, Product, SaleRecord, AppSettings, TabKey } from './src/types';
+import {
+  DEFAULT_SETTINGS,
+  loadCatalog,
+  saveCatalog,
+  loadSales,
+  saveSales,
+  loadSettings,
+  saveSettings,
+  syncWithServer,
+} from './src/storage';
 
 export default function App() {
-  const [theme, setTheme] = useState<ThemeMode>('dark');
+  const [activeTab, setActiveTab] = useState<TabKey>('scan');
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [catalog, setCatalog] = useState<Product[]>([]);
+  const [sales, setSales] = useState<SaleRecord[]>([]);
+  const [cart, setCart] = useState<CartItem[]>([]);
+
+  // Scanner & UI state
   const [torch, setTorch] = useState(false);
   const [showQuickScan, setShowQuickScan] = useState(false);
-  const [cart, setCart] = useState<CartItem[]>([]);
+  const [manualBarcode, setManualBarcode] = useState('');
+  const [syncStatus, setSyncStatus] = useState('Offline Ready');
   const [permission, requestPermission] = useCameraPermissions();
   const lastScanRef = useRef<{ code: string; time: number }>({ code: '', time: 0 });
 
@@ -31,7 +48,14 @@ export default function App() {
   const [mpesaPhone, setMpesaPhone] = useState('07');
   const [mpesaRef, setMpesaRef] = useState('');
 
-  const isDark = theme === 'dark';
+  // Settings: add/edit product
+  const [newBarcode, setNewBarcode] = useState('');
+  const [newName, setNewName] = useState('');
+  const [newPrice, setNewPrice] = useState('');
+
+  const isWeb = Platform.OS === 'web';
+  const isDark = settings.theme === 'dark';
+
   const colors = useMemo(
     () =>
       isDark
@@ -60,10 +84,33 @@ export default function App() {
     [isDark]
   );
 
-  const total = useMemo(
-    () => cart.reduce((sum, item) => sum + item.price * item.qty, 0),
-    [cart]
-  );
+  // Hydrate offline storage on startup
+  useEffect(() => {
+    (async () => {
+      const [c, s, cfg] = await Promise.all([loadCatalog(), loadSales(), loadSettings()]);
+      setCatalog(c);
+      setSales(s);
+      setSettings(cfg);
+    })();
+  }, []);
+
+  const updateSettings = async (patch: Partial<AppSettings>) => {
+    const next = { ...settings, ...patch };
+    setSettings(next);
+    await saveSettings(next);
+  };
+
+  const handleSync = async () => {
+    setSyncStatus('Syncing...');
+    try {
+      const res = await syncWithServer(settings.apiUrl, sales, catalog);
+      setSales(res.syncedSales);
+      setCatalog(res.updatedCatalog);
+      setSyncStatus(res.message);
+    } catch {
+      setSyncStatus('Offline — queued locally');
+    }
+  };
 
   const addProduct = (product: Product) => {
     setCart((prev) => {
@@ -77,9 +124,22 @@ export default function App() {
     });
   };
 
+  const lookupAndAdd = (code: string) => {
+    const clean = code.trim();
+    if (!clean) return;
+    const found = catalog.find((p) => p.barcode === clean);
+    addProduct(
+      found ?? {
+        barcode: clean,
+        name: `Item ${clean.slice(-4)}`,
+        price: 100,
+      }
+    );
+    setManualBarcode('');
+  };
+
   const handleBarCodeScanned = (result: BarcodeScanningResult) => {
     const now = Date.now();
-    // 1.5s debounce per barcode so a single hold doesn't double-scan
     if (
       lastScanRef.current.code === result.data &&
       now - lastScanRef.current.time < 1500
@@ -87,17 +147,7 @@ export default function App() {
       return;
     }
     lastScanRef.current = { code: result.data, time: now };
-
-    const found = LOCAL_CATALOG.find((p) => p.barcode === result.data);
-    if (found) {
-      addProduct(found);
-    } else {
-      addProduct({
-        barcode: result.data,
-        name: `Item ${result.data.slice(-4)}`,
-        price: 100,
-      });
-    }
+    lookupAndAdd(result.data);
   };
 
   const updateQty = (barcode: string, delta: number) => {
@@ -112,14 +162,94 @@ export default function App() {
     setCart((prev) => prev.filter((i) => i.barcode !== barcode));
   };
 
-  const completeSale = (method: string) => {
-    Alert.alert('Sale Recorded', `Paid KES ${total.toLocaleString()} via ${method}.`);
+  const total = useMemo(
+    () => cart.reduce((sum, item) => sum + item.price * item.qty, 0),
+    [cart]
+  );
+
+  const completeSale = async (method: 'CASH' | 'MPESA_STK' | 'MPESA_TILL', reference?: string) => {
+    const record: SaleRecord = {
+      id: `S-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      total,
+      method,
+      reference,
+      items: cart,
+      synced: false,
+    };
+    const nextSales = [record, ...sales];
+    setSales(nextSales);
+    await saveSales(nextSales);
+
     setCart([]);
     setCashTendered('');
     setMpesaRef('');
     setCashModalVisible(false);
     setMpesaModalVisible(false);
+    Alert.alert('Sale Saved Offline', `KES ${record.total.toLocaleString()} via ${method}`);
+
+    if (settings.apiUrl.trim()) {
+      handleSync();
+    }
   };
+
+  const handleSaveCatalogItem = async () => {
+    const priceNum = parseFloat(newPrice);
+    if (!newBarcode.trim() || !newName.trim() || isNaN(priceNum) || priceNum <= 0) {
+      Alert.alert('Invalid Item', 'Enter a valid barcode, name, and positive price.');
+      return;
+    }
+    const existingIdx = catalog.findIndex((p) => p.barcode === newBarcode.trim());
+    const entry: Product = {
+      barcode: newBarcode.trim(),
+      name: newName.trim(),
+      price: priceNum,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextCatalog =
+      existingIdx >= 0
+        ? catalog.map((p, idx) => (idx === existingIdx ? entry : p))
+        : [entry, ...catalog];
+    setCatalog(nextCatalog);
+    await saveCatalog(nextCatalog);
+    setNewBarcode('');
+    setNewName('');
+    setNewPrice('');
+  };
+
+  const handleUpdatePrice = async (barcode: string, rawPrice: string) => {
+    const p = parseFloat(rawPrice);
+    if (isNaN(p) || p <= 0) return;
+    const nextCatalog = catalog.map((item) =>
+      item.barcode === barcode ? { ...item, price: p, updatedAt: new Date().toISOString() } : item
+    );
+    setCatalog(nextCatalog);
+    await saveCatalog(nextCatalog);
+  };
+
+  // Analytics & Sales aggregates
+  const analytics = useMemo(() => {
+    const totalRevenue = sales.reduce((sum, s) => sum + s.total, 0);
+    const cashTotal = sales.filter((s) => s.method === 'CASH').reduce((sum, s) => sum + s.total, 0);
+    const mpesaTotal = totalRevenue - cashTotal;
+    const pendingSyncCount = sales.filter((s) => !s.synced).length;
+    const totalUnits = sales.reduce(
+      (sum, s) => sum + s.items.reduce((isum, i) => isum + i.qty, 0),
+      0
+    );
+    const avgBasket = sales.length > 0 ? Math.round(totalRevenue / sales.length) : 0;
+
+    const itemCounts: Record<string, { name: string; qty: number }> = {};
+    sales.forEach((s) =>
+      s.items.forEach((i) => {
+        if (!itemCounts[i.barcode]) itemCounts[i.barcode] = { name: i.name, qty: 0 };
+        itemCounts[i.barcode].qty += i.qty;
+      })
+    );
+    const topItem = Object.values(itemCounts).sort((a, b) => b.qty - a.qty)[0] || null;
+
+    return { totalRevenue, cashTotal, mpesaTotal, pendingSyncCount, totalUnits, avgBasket, topItem };
+  }, [sales]);
 
   const tenderedNum = parseFloat(cashTendered) || 0;
   const change = tenderedNum - total;
@@ -130,145 +260,366 @@ export default function App() {
 
       {/* Header */}
       <View style={[styles.header, { borderBottomColor: colors.border }]}>
-        <Text style={[styles.title, { color: colors.text }]}>Scan + Pay</Text>
-        <View style={styles.headerActions}>
-          <TouchableOpacity
-            onPress={() => setTheme(isDark ? 'light' : 'dark')}
-            style={[styles.pillBtn, { borderColor: colors.border, backgroundColor: colors.card }]}
-          >
-            <Text style={{ color: colors.text, fontSize: 12, fontWeight: '600' }}>
-              {isDark ? 'Light' : 'Dark'}
-            </Text>
-          </TouchableOpacity>
+        <View>
+          <Text style={[styles.title, { color: colors.text }]}>{settings.shopName}</Text>
+          <Text style={{ color: colors.muted, fontSize: 11 }}>
+            {analytics.pendingSyncCount > 0
+              ? `${analytics.pendingSyncCount} pending sync • ${syncStatus}`
+              : syncStatus}
+          </Text>
+        </View>
+        {activeTab === 'scan' && !isWeb && (
           <TouchableOpacity
             onPress={() => setTorch((t) => !t)}
-            style={[styles.pillBtn, { borderColor: colors.border, backgroundColor: torch ? colors.accent : colors.card }]}
+            style={[
+              styles.pillBtn,
+              { borderColor: colors.border, backgroundColor: torch ? colors.accent : colors.card },
+            ]}
           >
             <Text style={{ color: torch ? '#fff' : colors.text, fontSize: 12, fontWeight: '600' }}>
               {torch ? 'Torch ON' : 'Torch'}
             </Text>
           </TouchableOpacity>
-        </View>
-      </View>
-
-      {/* Top Scanner Viewport */}
-      <View style={[styles.scannerBox, { borderColor: colors.border }]}>
-        {permission?.granted ? (
-          <CameraView
-            style={StyleSheet.absoluteFillObject}
-            enableTorch={torch}
-            barcodeScannerSettings={{ barcodeTypes: ['ean13', 'ean8', 'upc_a', 'code128', 'qr'] }}
-            onBarcodeScanned={handleBarCodeScanned}
-          />
-        ) : (
-          <TouchableOpacity style={styles.permBox} onPress={requestPermission}>
-            <Text style={[styles.permText, { color: colors.text }]}>
-              Tap to enable camera scanner
-            </Text>
-          </TouchableOpacity>
         )}
-        <View style={styles.scanFrame} />
       </View>
 
-      {/* Expandable Vertical Quick Scan Drawer */}
-      <TouchableOpacity
-        onPress={() => setShowQuickScan((v) => !v)}
-        style={[styles.quickToggle, { backgroundColor: colors.card, borderColor: colors.border }]}
-      >
-        <Text style={{ color: colors.text, fontWeight: '600', fontSize: 13 }}>
-          {showQuickScan ? 'Hide Quick Test Scan ▲' : 'Quick Test Scan (No Camera) ▼'}
-        </Text>
-      </TouchableOpacity>
-
-      {showQuickScan && (
-        <ScrollView style={[styles.quickList, { backgroundColor: colors.card, borderColor: colors.border }]}>
-          {LOCAL_CATALOG.map((p) => (
-            <TouchableOpacity
-              key={p.barcode}
-              onPress={() => addProduct(p)}
-              style={[styles.quickRow, { borderBottomColor: colors.border }]}
-            >
-              <Text style={{ color: colors.text, fontSize: 13, flex: 1 }}>{p.name}</Text>
-              <Text style={{ color: colors.accent, fontWeight: '700', fontSize: 13 }}>
-                + KES {p.price}
+      {/* TAB 1: SCAN & PAY */}
+      {activeTab === 'scan' && (
+        <View style={styles.flexOne}>
+          {isWeb ? (
+            <View style={[styles.webScannerBox, { backgroundColor: colors.card, borderColor: colors.border }]}>
+              <Text style={{ color: colors.muted, fontSize: 12, marginBottom: 6 }}>
+                PC Barcode / USB Scanner Input (Press Enter to Add)
               </Text>
-            </TouchableOpacity>
-          ))}
-        </ScrollView>
-      )}
-
-      {/* Strictly Vertical Scanned Items List */}
-      <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
-        {cart.length === 0 ? (
-          <Text style={[styles.emptyText, { color: colors.muted }]}>
-            No items scanned yet. Point camera at a barcode or use Quick Test Scan.
-          </Text>
-        ) : (
-          cart.map((item) => (
-            <View
-              key={item.barcode}
-              style={[styles.itemCard, { backgroundColor: colors.card, borderColor: colors.border }]}
-            >
-              <Text style={[styles.itemName, { color: colors.text }]}>{item.name}</Text>
-              <Text style={[styles.itemUnit, { color: colors.muted }]}>
-                Unit: KES {item.price.toLocaleString()}
-              </Text>
-              <View style={styles.itemControls}>
-                <View style={styles.qtyGroup}>
-                  <TouchableOpacity
-                    onPress={() => updateQty(item.barcode, -1)}
-                    style={[styles.qtyBtn, { borderColor: colors.border }]}
-                  >
-                    <Text style={{ color: colors.text, fontWeight: '700', fontSize: 16 }}>−</Text>
-                  </TouchableOpacity>
-                  <Text style={[styles.qtyText, { color: colors.text }]}>{item.qty}</Text>
-                  <TouchableOpacity
-                    onPress={() => updateQty(item.barcode, 1)}
-                    style={[styles.qtyBtn, { borderColor: colors.border }]}
-                  >
-                    <Text style={{ color: colors.text, fontWeight: '700', fontSize: 16 }}>+</Text>
-                  </TouchableOpacity>
-                </View>
-
-                <Text style={[styles.lineTotal, { color: colors.text }]}>
-                  KES {(item.price * item.qty).toLocaleString()}
-                </Text>
-
-                <TouchableOpacity onPress={() => removeItem(item.barcode)}>
-                  <Text style={{ color: colors.danger, fontWeight: '600', fontSize: 13 }}>
-                    Remove
-                  </Text>
+              <View style={styles.rowGap}>
+                <TextInput
+                  placeholder="Scan or type barcode..."
+                  placeholderTextColor={colors.muted}
+                  value={manualBarcode}
+                  onChangeText={setManualBarcode}
+                  onSubmitEditing={() => lookupAndAdd(manualBarcode)}
+                  style={[styles.inputInline, { color: colors.text, borderColor: colors.border }]}
+                />
+                <TouchableOpacity
+                  onPress={() => lookupAndAdd(manualBarcode)}
+                  style={[styles.pillBtn, { backgroundColor: colors.accent, borderColor: colors.accent }]}
+                >
+                  <Text style={{ color: '#fff', fontWeight: '700' }}>Add</Text>
                 </TouchableOpacity>
               </View>
             </View>
-          ))
-        )}
-      </ScrollView>
+          ) : (
+            <View style={[styles.scannerBox, { borderColor: colors.border }]}>
+              {permission?.granted ? (
+                <CameraView
+                  style={StyleSheet.absoluteFillObject}
+                  enableTorch={torch}
+                  barcodeScannerSettings={{ barcodeTypes: ['ean13', 'ean8', 'upc_a', 'code128', 'qr'] }}
+                  onBarcodeScanned={handleBarCodeScanned}
+                />
+              ) : (
+                <TouchableOpacity style={styles.permBox} onPress={requestPermission}>
+                  <Text style={[styles.permText, { color: colors.text }]}>
+                    Tap to enable camera scanner
+                  </Text>
+                </TouchableOpacity>
+              )}
+              <View style={styles.scanFrame} />
+            </View>
+          )}
 
-      {/* Pinned Bottom Total + Stacked Vertical Payment Buttons */}
-      <View style={[styles.footer, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
-        <View style={styles.totalRow}>
-          <Text style={[styles.totalLabel, { color: colors.muted }]}>TOTAL</Text>
-          <Text style={[styles.totalValue, { color: colors.text }]}>
-            KES {total.toLocaleString()}
-          </Text>
+          {/* Expandable Vertical Quick Test Scan */}
+          <TouchableOpacity
+            onPress={() => setShowQuickScan((v) => !v)}
+            style={[styles.quickToggle, { backgroundColor: colors.card, borderColor: colors.border }]}
+          >
+            <Text style={{ color: colors.text, fontWeight: '600', fontSize: 13 }}>
+              {showQuickScan ? 'Hide Quick Catalog ▲' : 'Quick Catalog / Test Scan ▼'}
+            </Text>
+          </TouchableOpacity>
+
+          {showQuickScan && (
+            <ScrollView style={[styles.quickList, { backgroundColor: colors.card, borderColor: colors.border }]}>
+              {catalog.map((p) => (
+                <TouchableOpacity
+                  key={p.barcode}
+                  onPress={() => addProduct(p)}
+                  style={[styles.quickRow, { borderBottomColor: colors.border }]}
+                >
+                  <Text style={{ color: colors.text, fontSize: 13, flex: 1 }}>{p.name}</Text>
+                  <Text style={{ color: colors.accent, fontWeight: '700', fontSize: 13 }}>
+                    + KES {p.price}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+          )}
+
+          {/* Strictly Vertical Scanned Items */}
+          <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
+            {cart.length === 0 ? (
+              <Text style={[styles.emptyText, { color: colors.muted }]}>
+                No items scanned yet. Works offline and online.
+              </Text>
+            ) : (
+              cart.map((item) => (
+                <View
+                  key={item.barcode}
+                  style={[styles.itemCard, { backgroundColor: colors.card, borderColor: colors.border }]}
+                >
+                  <Text style={[styles.itemName, { color: colors.text }]}>{item.name}</Text>
+                  <Text style={[styles.itemUnit, { color: colors.muted }]}>
+                    Unit: KES {item.price.toLocaleString()}
+                  </Text>
+                  <View style={styles.itemControls}>
+                    <View style={styles.qtyGroup}>
+                      <TouchableOpacity
+                        onPress={() => updateQty(item.barcode, -1)}
+                        style={[styles.qtyBtn, { borderColor: colors.border }]}
+                      >
+                        <Text style={{ color: colors.text, fontWeight: '700', fontSize: 16 }}>−</Text>
+                      </TouchableOpacity>
+                      <Text style={[styles.qtyText, { color: colors.text }]}>{item.qty}</Text>
+                      <TouchableOpacity
+                        onPress={() => updateQty(item.barcode, 1)}
+                        style={[styles.qtyBtn, { borderColor: colors.border }]}
+                      >
+                        <Text style={{ color: colors.text, fontWeight: '700', fontSize: 16 }}>+</Text>
+                      </TouchableOpacity>
+                    </View>
+                    <Text style={[styles.lineTotal, { color: colors.text }]}>
+                      KES {(item.price * item.qty).toLocaleString()}
+                    </Text>
+                    <TouchableOpacity onPress={() => removeItem(item.barcode)}>
+                      <Text style={{ color: colors.danger, fontWeight: '600', fontSize: 13 }}>
+                        Remove
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))
+            )}
+          </ScrollView>
+
+          {/* Pinned Total & Vertical Payment Buttons */}
+          <View style={[styles.footer, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
+            <View style={styles.totalRow}>
+              <Text style={[styles.totalLabel, { color: colors.muted }]}>TOTAL</Text>
+              <Text style={[styles.totalValue, { color: colors.text }]}>
+                KES {total.toLocaleString()}
+              </Text>
+            </View>
+            <TouchableOpacity
+              disabled={total === 0}
+              onPress={() => setCashModalVisible(true)}
+              style={[styles.payBtn, { backgroundColor: colors.cashBtn, opacity: total === 0 ? 0.4 : 1 }]}
+            >
+              <Text style={styles.payBtnText}>CASH</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              disabled={total === 0}
+              onPress={() => setMpesaModalVisible(true)}
+              style={[styles.payBtn, { backgroundColor: colors.mpesaBtn, opacity: total === 0 ? 0.4 : 1 }]}
+            >
+              <Text style={styles.payBtnText}>M-PESA</Text>
+            </TouchableOpacity>
+          </View>
         </View>
+      )}
 
-        <TouchableOpacity
-          disabled={total === 0}
-          onPress={() => setCashModalVisible(true)}
-          style={[styles.payBtn, { backgroundColor: colors.cashBtn, opacity: total === 0 ? 0.4 : 1 }]}
-        >
-          <Text style={styles.payBtnText}>CASH</Text>
-        </TouchableOpacity>
+      {/* TAB 2: TOTAL SALES SO FAR */}
+      {activeTab === 'sales' && (
+        <ScrollView style={styles.flexOne} contentContainerStyle={styles.pageContent}>
+          <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Text style={[styles.statLabel, { color: colors.muted }]}>TOTAL SALES SO FAR</Text>
+            <Text style={[styles.statBig, { color: colors.text }]}>
+              KES {analytics.totalRevenue.toLocaleString()}
+            </Text>
+            <Text style={{ color: colors.muted, fontSize: 12, marginTop: 4 }}>
+              Cash: KES {analytics.cashTotal.toLocaleString()}  •  M-Pesa: KES {analytics.mpesaTotal.toLocaleString()}
+            </Text>
+            <TouchableOpacity
+              onPress={handleSync}
+              style={[styles.payBtn, { backgroundColor: colors.accent, marginTop: 12 }]}
+            >
+              <Text style={styles.payBtnText}>
+                Sync Now ({analytics.pendingSyncCount} Pending)
+              </Text>
+            </TouchableOpacity>
+          </View>
 
-        <TouchableOpacity
-          disabled={total === 0}
-          onPress={() => setMpesaModalVisible(true)}
-          style={[styles.payBtn, { backgroundColor: colors.mpesaBtn, opacity: total === 0 ? 0.4 : 1 }]}
-        >
-          <Text style={styles.payBtnText}>M-PESA</Text>
-        </TouchableOpacity>
+          {sales.length === 0 ? (
+            <Text style={[styles.emptyText, { color: colors.muted }]}>
+              No sales recorded yet.
+            </Text>
+          ) : (
+            sales.map((s) => (
+              <View
+                key={s.id}
+                style={[styles.itemCard, { backgroundColor: colors.card, borderColor: colors.border }]}
+              >
+                <View style={styles.rowBetween}>
+                  <Text style={[styles.itemName, { color: colors.text }]}>
+                    KES {s.total.toLocaleString()}
+                  </Text>
+                  <Text
+                    style={{
+                      color: s.synced ? colors.accent : colors.danger,
+                      fontSize: 11,
+                      fontWeight: '700',
+                    }}
+                  >
+                    {s.synced ? 'SYNCED' : 'OFFLINE'}
+                  </Text>
+                </View>
+                <Text style={{ color: colors.muted, fontSize: 12 }}>
+                  {s.method} {s.reference ? `(${s.reference})` : ''} •{' '}
+                  {new Date(s.timestamp).toLocaleString()}
+                </Text>
+                <Text style={{ color: colors.muted, fontSize: 12 }}>
+                  {s.items.reduce((sum, i) => sum + i.qty, 0)} item(s)
+                </Text>
+              </View>
+            ))
+          )}
+        </ScrollView>
+      )}
+
+      {/* TAB 3: SETTINGS & ANALYTICS */}
+      {activeTab === 'settings' && (
+        <ScrollView style={styles.flexOne} contentContainerStyle={styles.pageContent}>
+          {/* Theme */}
+          <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>Appearance</Text>
+            <TouchableOpacity
+              onPress={() => updateSettings({ theme: isDark ? 'light' : 'dark' })}
+              style={[styles.pillBtn, { borderColor: colors.border, alignItems: 'center', paddingVertical: 10 }]}
+            >
+              <Text style={{ color: colors.text, fontWeight: '700' }}>
+                Switch to {isDark ? 'Light Mode' : 'Dark Mode'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Analytics */}
+          <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>Analytics</Text>
+            <Text style={{ color: colors.text, fontSize: 13 }}>
+              Total Transactions: {sales.length}
+            </Text>
+            <Text style={{ color: colors.text, fontSize: 13 }}>
+              Total Units Sold: {analytics.totalUnits}
+            </Text>
+            <Text style={{ color: colors.text, fontSize: 13 }}>
+              Average Basket: KES {analytics.avgBasket.toLocaleString()}
+            </Text>
+            <Text style={{ color: colors.text, fontSize: 13 }}>
+              Top Item: {analytics.topItem ? `${analytics.topItem.name} (${analytics.topItem.qty} sold)` : '—'}
+            </Text>
+          </View>
+
+          {/* Online Sync Config */}
+          <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>Shop & Online Sync</Text>
+            <TextInput
+              placeholder="Shop Name"
+              placeholderTextColor={colors.muted}
+              value={settings.shopName}
+              onChangeText={(v) => updateSettings({ shopName: v })}
+              style={[styles.input, { color: colors.text, borderColor: colors.border }]}
+            />
+            <TextInput
+              placeholder="Backend API URL (e.g. https://your-api.onrender.com)"
+              placeholderTextColor={colors.muted}
+              autoCapitalize="none"
+              value={settings.apiUrl}
+              onChangeText={(v) => updateSettings({ apiUrl: v })}
+              style={[styles.input, { color: colors.text, borderColor: colors.border }]}
+            />
+            <TouchableOpacity
+              onPress={handleSync}
+              style={[styles.payBtn, { backgroundColor: colors.accent }]}
+            >
+              <Text style={styles.payBtnText}>Sync Prices & Sales Now</Text>
+            </TouchableOpacity>
+          </View>
+
+          {/* Add / Update Prices */}
+          <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
+            <Text style={[styles.sectionTitle, { color: colors.text }]}>Add Product / Price Change</Text>
+            <TextInput
+              placeholder="Barcode"
+              placeholderTextColor={colors.muted}
+              value={newBarcode}
+              onChangeText={setNewBarcode}
+              style={[styles.input, { color: colors.text, borderColor: colors.border }]}
+            />
+            <TextInput
+              placeholder="Product Name"
+              placeholderTextColor={colors.muted}
+              value={newName}
+              onChangeText={setNewName}
+              style={[styles.input, { color: colors.text, borderColor: colors.border }]}
+            />
+            <TextInput
+              keyboardType="numeric"
+              placeholder="Price (KES)"
+              placeholderTextColor={colors.muted}
+              value={newPrice}
+              onChangeText={setNewPrice}
+              style={[styles.input, { color: colors.text, borderColor: colors.border }]}
+            />
+            <TouchableOpacity
+              onPress={handleSaveCatalogItem}
+              style={[styles.payBtn, { backgroundColor: colors.cashBtn }]}
+            >
+              <Text style={styles.payBtnText}>Save Product</Text>
+            </TouchableOpacity>
+
+            <Text style={[styles.sectionTitle, { color: colors.text, marginTop: 14 }]}>
+              Quick Price Editor
+            </Text>
+            {catalog.map((p) => (
+              <View key={p.barcode} style={[styles.priceRow, { borderBottomColor: colors.border }]}>
+                <Text style={{ color: colors.text, fontSize: 13, flex: 1 }}>{p.name}</Text>
+                <TextInput
+                  keyboardType="numeric"
+                  defaultValue={String(p.price)}
+                  onEndEditing={(e) => handleUpdatePrice(p.barcode, e.nativeEvent.text)}
+                  style={[styles.priceInput, { color: colors.text, borderColor: colors.border }]}
+                />
+              </View>
+            ))}
+          </View>
+        </ScrollView>
+      )}
+
+      {/* 3-TAB BOTTOM NAVIGATION */}
+      <View style={[styles.bottomNav, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
+        {(['scan', 'sales', 'settings'] as TabKey[]).map((tab) => {
+          const active = activeTab === tab;
+          const label = tab === 'scan' ? 'Scan & Pay' : tab === 'sales' ? 'Sales' : 'Settings';
+          return (
+            <TouchableOpacity
+              key={tab}
+              onPress={() => setActiveTab(tab)}
+              style={[
+                styles.navBtn,
+                active && { borderTopWidth: 2, borderTopColor: colors.accent },
+              ]}
+            >
+              <Text
+                style={{
+                  color: active ? colors.accent : colors.muted,
+                  fontWeight: active ? '800' : '600',
+                  fontSize: 13,
+                }}
+              >
+                {label}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
       </View>
 
       {/* Cash Modal */}
@@ -322,16 +673,14 @@ export default function App() {
             <Text style={[styles.modalSub, { color: colors.muted }]}>
               Total Due: KES {total.toLocaleString()}
             </Text>
-
             <TouchableOpacity
               onPress={() => setMpesaMode(mpesaMode === 'STK' ? 'TILL' : 'STK')}
-              style={[styles.pillBtn, { borderColor: colors.border, marginBottom: 12, alignSelf: 'stretch', alignItems: 'center' }]}
+              style={[styles.pillBtn, { borderColor: colors.border, marginBottom: 12, alignItems: 'center' }]}
             >
               <Text style={{ color: colors.text, fontWeight: '600' }}>
-                {mpesaMode === 'STK' ? 'Mode: STK Push (Tap to switch to Till)' : 'Mode: Till Fallback (Tap for STK)'}
+                {mpesaMode === 'STK' ? 'Mode: STK Push (Tap for Till)' : 'Mode: Till Fallback (Tap for STK)'}
               </Text>
             </TouchableOpacity>
-
             {mpesaMode === 'STK' ? (
               <TextInput
                 keyboardType="phone-pad"
@@ -344,17 +693,19 @@ export default function App() {
             ) : (
               <TextInput
                 autoCapitalize="characters"
-                placeholder="M-Pesa Receipt Code (e.g. SLK...)"
+                placeholder="M-Pesa Receipt Code"
                 placeholderTextColor={colors.muted}
                 value={mpesaRef}
                 onChangeText={setMpesaRef}
                 style={[styles.input, { color: colors.text, borderColor: colors.border }]}
               />
             )}
-
             <TouchableOpacity
               onPress={() =>
-                completeSale(mpesaMode === 'STK' ? `M-PESA STK (${mpesaPhone})` : `M-PESA TILL (${mpesaRef})`)
+                completeSale(
+                  mpesaMode === 'STK' ? 'MPESA_STK' : 'MPESA_TILL',
+                  mpesaMode === 'STK' ? mpesaPhone : mpesaRef
+                )
               }
               style={[styles.payBtn, { backgroundColor: colors.mpesaBtn }]}
             >
@@ -374,6 +725,7 @@ export default function App() {
 
 const styles = StyleSheet.create({
   container: { flex: 1 },
+  flexOne: { flex: 1 },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -383,10 +735,9 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   title: { fontSize: 18, fontWeight: '800' },
-  headerActions: { flexDirection: 'row', gap: 8 },
   pillBtn: { paddingHorizontal: 12, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
   scannerBox: {
-    height: 170,
+    height: 155,
     margin: 12,
     borderRadius: 12,
     overflow: 'hidden',
@@ -395,9 +746,20 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#000',
   },
+  webScannerBox: { margin: 12, padding: 12, borderRadius: 12, borderWidth: 1 },
+  rowGap: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  rowBetween: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
+  inputInline: {
+    flex: 1,
+    borderWidth: 1,
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontSize: 14,
+  },
   scanFrame: {
     width: '72%',
-    height: 90,
+    height: 85,
     borderWidth: 2,
     borderColor: '#2ea043',
     borderRadius: 8,
@@ -412,7 +774,7 @@ const styles = StyleSheet.create({
     borderWidth: 1,
   },
   quickList: {
-    maxHeight: 140,
+    maxHeight: 130,
     marginHorizontal: 12,
     marginTop: 6,
     borderRadius: 8,
@@ -427,13 +789,9 @@ const styles = StyleSheet.create({
   },
   list: { flex: 1, marginTop: 8 },
   listContent: { paddingHorizontal: 12, paddingBottom: 12, gap: 8 },
+  pageContent: { padding: 12, gap: 12, paddingBottom: 24 },
   emptyText: { textAlign: 'center', marginTop: 28, fontSize: 14, paddingHorizontal: 20 },
-  itemCard: {
-    padding: 12,
-    borderRadius: 10,
-    borderWidth: 1,
-    gap: 4,
-  },
+  itemCard: { padding: 12, borderRadius: 10, borderWidth: 1, gap: 4 },
   itemName: { fontSize: 15, fontWeight: '700' },
   itemUnit: { fontSize: 12 },
   itemControls: {
@@ -456,31 +814,43 @@ const styles = StyleSheet.create({
   footer: {
     paddingHorizontal: 12,
     paddingTop: 10,
-    paddingBottom: 16,
+    paddingBottom: 10,
     borderTopWidth: 1,
     gap: 8,
   },
   totalRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   totalLabel: { fontSize: 13, fontWeight: '700' },
   totalValue: { fontSize: 22, fontWeight: '900' },
-  payBtn: {
-    paddingVertical: 13,
-    borderRadius: 10,
+  payBtn: { paddingVertical: 12, borderRadius: 10, alignItems: 'center', width: '100%' },
+  payBtnText: { color: '#ffffff', fontSize: 14, fontWeight: '800', letterSpacing: 0.4 },
+  statCard: { padding: 14, borderRadius: 12, borderWidth: 1, gap: 6 },
+  statLabel: { fontSize: 12, fontWeight: '700' },
+  statBig: { fontSize: 26, fontWeight: '900' },
+  sectionTitle: { fontSize: 15, fontWeight: '800', marginBottom: 4 },
+  priceRow: {
+    flexDirection: 'row',
     alignItems: 'center',
-    width: '100%',
+    justifyContent: 'space-between',
+    paddingVertical: 8,
+    borderBottomWidth: 1,
   },
-  payBtnText: { color: '#ffffff', fontSize: 15, fontWeight: '800', letterSpacing: 0.5 },
+  priceInput: {
+    borderWidth: 1,
+    borderRadius: 6,
+    width: 80,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    textAlign: 'right',
+    fontSize: 13,
+  },
+  bottomNav: { flexDirection: 'row', borderTopWidth: 1, height: 52 },
+  navBtn: { flex: 1, justifyContent: 'center', alignItems: 'center' },
   modalBackdrop: {
     flex: 1,
     backgroundColor: 'rgba(0,0,0,0.65)',
     justifyContent: 'flex-end',
   },
-  modalCard: {
-    padding: 18,
-    borderTopLeftRadius: 18,
-    borderTopRightRadius: 18,
-    borderWidth: 1,
-  },
+  modalCard: { padding: 18, borderTopLeftRadius: 18, borderTopRightRadius: 18, borderWidth: 1 },
   modalTitle: { fontSize: 18, fontWeight: '800', marginBottom: 4 },
   modalSub: { fontSize: 14, marginBottom: 12 },
   input: {
@@ -488,8 +858,8 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    fontSize: 15,
-    marginBottom: 12,
+    fontSize: 14,
+    marginBottom: 8,
   },
   cancelBtn: { alignItems: 'center', paddingVertical: 12 },
 });
