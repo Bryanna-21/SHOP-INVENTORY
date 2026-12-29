@@ -11,6 +11,11 @@ on:
         description: "Optional X-Shop-Token"
         required: false
         default: ""
+  pull_request:
+    branches: [main]
+    paths:
+      - "mobile/**"
+      - ".github/workflows/build-mobile.yml"
   push:
     branches: [main]
     paths:
