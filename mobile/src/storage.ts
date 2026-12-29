@@ -12,6 +12,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'dark',
   apiUrl: '',
   shopName: 'Local Shop POS',
+  deviceId: `dev-${Math.random().toString(36).slice(2, 8)}`,
 };
 
 export async function loadCatalog(): Promise<Product[]> {
@@ -55,6 +56,7 @@ export async function saveSettings(settings: AppSettings): Promise<void> {
 
 export async function syncWithServer(
   apiUrl: string,
+  deviceId: string,
   sales: SaleRecord[],
   catalog: Product[]
 ): Promise<{ syncedSales: SaleRecord[]; updatedCatalog: Product[]; message: string }> {
@@ -63,7 +65,7 @@ export async function syncWithServer(
     return {
       syncedSales: sales,
       updatedCatalog: catalog,
-      message: 'Offline mode: set a Backend API URL in Settings to sync online.',
+      message: 'Offline mode: set a Backend API URL in Settings to sync.',
     };
   }
 
@@ -71,25 +73,38 @@ export async function syncWithServer(
   let nextSales = [...sales];
   let nextCatalog = [...catalog];
 
-  // 1. Push pending sales
+  // 1. Push pending sales using idempotencyKey (backend deduplicates safely)
   if (pending.length > 0) {
     const pushRes = await fetch(`${base}/api/sync/sales`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Device-Id': deviceId,
+      },
       body: JSON.stringify({ sales: pending }),
     });
     if (!pushRes.ok) throw new Error(`Sales push failed (${pushRes.status})`);
+
     const pendingIds = new Set(pending.map((p) => p.id));
-    nextSales = nextSales.map((s) => (pendingIds.has(s.id) ? { ...s, synced: true } : s));
+    nextSales = nextSales.map((s) =>
+      pendingIds.has(s.id) ? { ...s, synced: true, status: 'SYNCED' } : s
+    );
     await saveSales(nextSales);
   }
 
-  // 2. Pull latest price changes / catalog
-  const pullRes = await fetch(`${base}/api/catalog`);
+  // 2. Conflict-safe catalog pull: preserve localOverride items until cleared
+  const pullRes = await fetch(`${base}/api/catalog`, {
+    headers: { 'X-Device-Id': deviceId },
+  });
   if (pullRes.ok) {
     const remoteCatalog: Product[] = await pullRes.json();
     if (Array.isArray(remoteCatalog) && remoteCatalog.length > 0) {
-      nextCatalog = remoteCatalog;
+      const localOverrides = new Map(
+        nextCatalog.filter((p) => p.localOverride).map((p) => [p.barcode, p])
+      );
+      nextCatalog = remoteCatalog.map((item) =>
+        localOverrides.has(item.barcode) ? localOverrides.get(item.barcode)! : item
+      );
       await saveCatalog(nextCatalog);
     }
   }
@@ -97,6 +112,6 @@ export async function syncWithServer(
   return {
     syncedSales: nextSales,
     updatedCatalog: nextCatalog,
-    message: `Synced ${pending.length} sale(s) and updated catalog.`,
+    message: `Synced ${pending.length} sale(s) & refreshed catalog.`,
   };
 }

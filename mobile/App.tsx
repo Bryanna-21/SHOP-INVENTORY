@@ -13,7 +13,15 @@ import {
 } from 'react-native';
 import { CameraView, useCameraPermissions, BarcodeScanningResult } from 'expo-camera';
 import { StatusBar } from 'expo-status-bar';
-import { CartItem, Product, SaleRecord, AppSettings, TabKey } from './src/types';
+import {
+  CartItem,
+  Product,
+  SaleRecord,
+  AppSettings,
+  TabKey,
+  PaymentMethod,
+  SettlementStatus,
+} from './src/types';
 import {
   DEFAULT_SETTINGS,
   loadCatalog,
@@ -32,7 +40,6 @@ export default function App() {
   const [sales, setSales] = useState<SaleRecord[]>([]);
   const [cart, setCart] = useState<CartItem[]>([]);
 
-  // Scanner & UI state
   const [torch, setTorch] = useState(false);
   const [showQuickScan, setShowQuickScan] = useState(false);
   const [manualBarcode, setManualBarcode] = useState('');
@@ -40,7 +47,6 @@ export default function App() {
   const [permission, requestPermission] = useCameraPermissions();
   const lastScanRef = useRef<{ code: string; time: number }>({ code: '', time: 0 });
 
-  // Payment modals
   const [cashModalVisible, setCashModalVisible] = useState(false);
   const [cashTendered, setCashTendered] = useState('');
   const [mpesaModalVisible, setMpesaModalVisible] = useState(false);
@@ -48,7 +54,6 @@ export default function App() {
   const [mpesaPhone, setMpesaPhone] = useState('07');
   const [mpesaRef, setMpesaRef] = useState('');
 
-  // Settings: add/edit product
   const [newBarcode, setNewBarcode] = useState('');
   const [newName, setNewName] = useState('');
   const [newPrice, setNewPrice] = useState('');
@@ -66,6 +71,7 @@ export default function App() {
             text: '#f0f6fc',
             muted: '#8b949e',
             accent: '#2ea043',
+            warn: '#d29922',
             danger: '#f85149',
             cashBtn: '#238636',
             mpesaBtn: '#16a34a',
@@ -77,6 +83,7 @@ export default function App() {
             text: '#1f2328',
             muted: '#57606a',
             accent: '#1a7f37',
+            warn: '#9a6700',
             danger: '#cf222e',
             cashBtn: '#1f2328',
             mpesaBtn: '#16a34a',
@@ -84,7 +91,6 @@ export default function App() {
     [isDark]
   );
 
-  // Hydrate offline storage on startup
   useEffect(() => {
     (async () => {
       const [c, s, cfg] = await Promise.all([loadCatalog(), loadSales(), loadSettings()]);
@@ -103,7 +109,7 @@ export default function App() {
   const handleSync = async () => {
     setSyncStatus('Syncing...');
     try {
-      const res = await syncWithServer(settings.apiUrl, sales, catalog);
+      const res = await syncWithServer(settings.apiUrl, settings.deviceId, sales, catalog);
       setSales(res.syncedSales);
       setCatalog(res.updatedCatalog);
       setSyncStatus(res.message);
@@ -167,16 +173,28 @@ export default function App() {
     [cart]
   );
 
-  const completeSale = async (method: 'CASH' | 'MPESA_STK' | 'MPESA_TILL', reference?: string) => {
+  const completeSale = async (method: PaymentMethod, reference?: string) => {
+    const now = Date.now();
+    const id = `S-${now}`;
+    const status: SettlementStatus =
+      method === 'CASH'
+        ? 'CONFIRMED_LOCAL'
+        : method === 'MPESA_TILL'
+        ? 'UNVERIFIED_HOLD'
+        : 'PENDING_SYNC';
+
     const record: SaleRecord = {
-      id: `S-${Date.now()}`,
-      timestamp: new Date().toISOString(),
+      id,
+      idempotencyKey: `${settings.deviceId}-${id}`,
+      timestamp: new Date(now).toISOString(),
       total,
       method,
-      reference,
+      status,
+      reference: reference?.trim() || undefined,
       items: cart,
       synced: false,
     };
+
     const nextSales = [record, ...sales];
     setSales(nextSales);
     await saveSales(nextSales);
@@ -186,7 +204,15 @@ export default function App() {
     setMpesaRef('');
     setCashModalVisible(false);
     setMpesaModalVisible(false);
-    Alert.alert('Sale Saved Offline', `KES ${record.total.toLocaleString()} via ${method}`);
+
+    const statusMsg =
+      status === 'UNVERIFIED_HOLD'
+        ? 'Saved as UNVERIFIED HOLD until backend confirms Till payment.'
+        : status === 'PENDING_SYNC'
+        ? 'Queued for backend STK verification.'
+        : 'Confirmed locally (Cash).';
+
+    Alert.alert('Sale Recorded', `KES ${record.total.toLocaleString()} — ${statusMsg}`);
 
     if (settings.apiUrl.trim()) {
       handleSync();
@@ -205,6 +231,7 @@ export default function App() {
       name: newName.trim(),
       price: priceNum,
       updatedAt: new Date().toISOString(),
+      localOverride: true,
     };
     const nextCatalog =
       existingIdx >= 0
@@ -221,18 +248,20 @@ export default function App() {
     const p = parseFloat(rawPrice);
     if (isNaN(p) || p <= 0) return;
     const nextCatalog = catalog.map((item) =>
-      item.barcode === barcode ? { ...item, price: p, updatedAt: new Date().toISOString() } : item
+      item.barcode === barcode
+        ? { ...item, price: p, updatedAt: new Date().toISOString(), localOverride: true }
+        : item
     );
     setCatalog(nextCatalog);
     await saveCatalog(nextCatalog);
   };
 
-  // Analytics & Sales aggregates
   const analytics = useMemo(() => {
     const totalRevenue = sales.reduce((sum, s) => sum + s.total, 0);
     const cashTotal = sales.filter((s) => s.method === 'CASH').reduce((sum, s) => sum + s.total, 0);
     const mpesaTotal = totalRevenue - cashTotal;
     const pendingSyncCount = sales.filter((s) => !s.synced).length;
+    const unverifiedCount = sales.filter((s) => s.status === 'UNVERIFIED_HOLD').length;
     const totalUnits = sales.reduce(
       (sum, s) => sum + s.items.reduce((isum, i) => isum + i.qty, 0),
       0
@@ -248,7 +277,16 @@ export default function App() {
     );
     const topItem = Object.values(itemCounts).sort((a, b) => b.qty - a.qty)[0] || null;
 
-    return { totalRevenue, cashTotal, mpesaTotal, pendingSyncCount, totalUnits, avgBasket, topItem };
+    return {
+      totalRevenue,
+      cashTotal,
+      mpesaTotal,
+      pendingSyncCount,
+      unverifiedCount,
+      totalUnits,
+      avgBasket,
+      topItem,
+    };
   }, [sales]);
 
   const tenderedNum = parseFloat(cashTendered) || 0;
@@ -328,7 +366,6 @@ export default function App() {
             </View>
           )}
 
-          {/* Expandable Vertical Quick Test Scan */}
           <TouchableOpacity
             onPress={() => setShowQuickScan((v) => !v)}
             style={[styles.quickToggle, { backgroundColor: colors.card, borderColor: colors.border }]}
@@ -355,7 +392,6 @@ export default function App() {
             </ScrollView>
           )}
 
-          {/* Strictly Vertical Scanned Items */}
           <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
             {cart.length === 0 ? (
               <Text style={[styles.emptyText, { color: colors.muted }]}>
@@ -401,7 +437,6 @@ export default function App() {
             )}
           </ScrollView>
 
-          {/* Pinned Total & Vertical Payment Buttons */}
           <View style={[styles.footer, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
             <View style={styles.totalRow}>
               <Text style={[styles.totalLabel, { color: colors.muted }]}>TOTAL</Text>
@@ -427,7 +462,7 @@ export default function App() {
         </View>
       )}
 
-      {/* TAB 2: TOTAL SALES SO FAR */}
+      {/* TAB 2: TOTAL SALES */}
       {activeTab === 'sales' && (
         <ScrollView style={styles.flexOne} contentContainerStyle={styles.pageContent}>
           <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
@@ -438,9 +473,14 @@ export default function App() {
             <Text style={{ color: colors.muted, fontSize: 12, marginTop: 4 }}>
               Cash: KES {analytics.cashTotal.toLocaleString()}  •  M-Pesa: KES {analytics.mpesaTotal.toLocaleString()}
             </Text>
+            {analytics.unverifiedCount > 0 && (
+              <Text style={{ color: colors.warn, fontSize: 12, fontWeight: '700' }}>
+                {analytics.unverifiedCount} M-Pesa Till payment(s) awaiting backend verification
+              </Text>
+            )}
             <TouchableOpacity
               onPress={handleSync}
-              style={[styles.payBtn, { backgroundColor: colors.accent, marginTop: 12 }]}
+              style={[styles.payBtn, { backgroundColor: colors.accent, marginTop: 10 }]}
             >
               <Text style={styles.payBtnText}>
                 Sync Now ({analytics.pendingSyncCount} Pending)
@@ -453,34 +493,36 @@ export default function App() {
               No sales recorded yet.
             </Text>
           ) : (
-            sales.map((s) => (
-              <View
-                key={s.id}
-                style={[styles.itemCard, { backgroundColor: colors.card, borderColor: colors.border }]}
-              >
-                <View style={styles.rowBetween}>
-                  <Text style={[styles.itemName, { color: colors.text }]}>
-                    KES {s.total.toLocaleString()}
+            sales.map((s) => {
+              const badgeColor =
+                s.status === 'SYNCED'
+                  ? colors.accent
+                  : s.status === 'UNVERIFIED_HOLD'
+                  ? colors.warn
+                  : colors.muted;
+              return (
+                <View
+                  key={s.id}
+                  style={[styles.itemCard, { backgroundColor: colors.card, borderColor: colors.border }]}
+                >
+                  <View style={styles.rowBetween}>
+                    <Text style={[styles.itemName, { color: colors.text }]}>
+                      KES {s.total.toLocaleString()}
+                    </Text>
+                    <Text style={{ color: badgeColor, fontSize: 11, fontWeight: '700' }}>
+                      {s.status.replace('_', ' ')}
+                    </Text>
+                  </View>
+                  <Text style={{ color: colors.muted, fontSize: 12 }}>
+                    {s.method} {s.reference ? `(${s.reference})` : ''} •{' '}
+                    {new Date(s.timestamp).toLocaleString()}
                   </Text>
-                  <Text
-                    style={{
-                      color: s.synced ? colors.accent : colors.danger,
-                      fontSize: 11,
-                      fontWeight: '700',
-                    }}
-                  >
-                    {s.synced ? 'SYNCED' : 'OFFLINE'}
+                  <Text style={{ color: colors.muted, fontSize: 11 }}>
+                    Key: {s.idempotencyKey} • {s.items.reduce((sum, i) => sum + i.qty, 0)} item(s)
                   </Text>
                 </View>
-                <Text style={{ color: colors.muted, fontSize: 12 }}>
-                  {s.method} {s.reference ? `(${s.reference})` : ''} •{' '}
-                  {new Date(s.timestamp).toLocaleString()}
-                </Text>
-                <Text style={{ color: colors.muted, fontSize: 12 }}>
-                  {s.items.reduce((sum, i) => sum + i.qty, 0)} item(s)
-                </Text>
-              </View>
-            ))
+              );
+            })
           )}
         </ScrollView>
       )}
@@ -488,7 +530,6 @@ export default function App() {
       {/* TAB 3: SETTINGS & ANALYTICS */}
       {activeTab === 'settings' && (
         <ScrollView style={styles.flexOne} contentContainerStyle={styles.pageContent}>
-          {/* Theme */}
           <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <Text style={[styles.sectionTitle, { color: colors.text }]}>Appearance</Text>
             <TouchableOpacity
@@ -501,15 +542,10 @@ export default function App() {
             </TouchableOpacity>
           </View>
 
-          {/* Analytics */}
           <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <Text style={[styles.sectionTitle, { color: colors.text }]}>Analytics</Text>
-            <Text style={{ color: colors.text, fontSize: 13 }}>
-              Total Transactions: {sales.length}
-            </Text>
-            <Text style={{ color: colors.text, fontSize: 13 }}>
-              Total Units Sold: {analytics.totalUnits}
-            </Text>
+            <Text style={{ color: colors.text, fontSize: 13 }}>Total Transactions: {sales.length}</Text>
+            <Text style={{ color: colors.text, fontSize: 13 }}>Total Units Sold: {analytics.totalUnits}</Text>
             <Text style={{ color: colors.text, fontSize: 13 }}>
               Average Basket: KES {analytics.avgBasket.toLocaleString()}
             </Text>
@@ -518,9 +554,11 @@ export default function App() {
             </Text>
           </View>
 
-          {/* Online Sync Config */}
           <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <Text style={[styles.sectionTitle, { color: colors.text }]}>Shop & Online Sync</Text>
+            <Text style={{ color: colors.muted, fontSize: 11 }}>
+              Device ID: {settings.deviceId} (No API keys stored on device)
+            </Text>
             <TextInput
               placeholder="Shop Name"
               placeholderTextColor={colors.muted}
@@ -544,7 +582,6 @@ export default function App() {
             </TouchableOpacity>
           </View>
 
-          {/* Add / Update Prices */}
           <View style={[styles.statCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
             <Text style={[styles.sectionTitle, { color: colors.text }]}>Add Product / Price Change</Text>
             <TextInput
@@ -581,7 +618,12 @@ export default function App() {
             </Text>
             {catalog.map((p) => (
               <View key={p.barcode} style={[styles.priceRow, { borderBottomColor: colors.border }]}>
-                <Text style={{ color: colors.text, fontSize: 13, flex: 1 }}>{p.name}</Text>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ color: colors.text, fontSize: 13 }}>{p.name}</Text>
+                  {p.localOverride && (
+                    <Text style={{ color: colors.warn, fontSize: 10 }}>Local override</Text>
+                  )}
+                </View>
                 <TextInput
                   keyboardType="numeric"
                   defaultValue={String(p.price)}
@@ -594,7 +636,7 @@ export default function App() {
         </ScrollView>
       )}
 
-      {/* 3-TAB BOTTOM NAVIGATION */}
+      {/* 3-TAB BOTTOM NAV */}
       <View style={[styles.bottomNav, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
         {(['scan', 'sales', 'settings'] as TabKey[]).map((tab) => {
           const active = activeTab === tab;
@@ -603,10 +645,7 @@ export default function App() {
             <TouchableOpacity
               key={tab}
               onPress={() => setActiveTab(tab)}
-              style={[
-                styles.navBtn,
-                active && { borderTopWidth: 2, borderTopColor: colors.accent },
-              ]}
+              style={[styles.navBtn, active && { borderTopWidth: 2, borderTopColor: colors.accent }]}
             >
               <Text
                 style={{
@@ -678,7 +717,7 @@ export default function App() {
               style={[styles.pillBtn, { borderColor: colors.border, marginBottom: 12, alignItems: 'center' }]}
             >
               <Text style={{ color: colors.text, fontWeight: '600' }}>
-                {mpesaMode === 'STK' ? 'Mode: STK Push (Tap for Till)' : 'Mode: Till Fallback (Tap for STK)'}
+                {mpesaMode === 'STK' ? 'Mode: STK Push (Tap for Till)' : 'Mode: Till Hold (Tap for STK)'}
               </Text>
             </TouchableOpacity>
             {mpesaMode === 'STK' ? (
@@ -710,7 +749,7 @@ export default function App() {
               style={[styles.payBtn, { backgroundColor: colors.mpesaBtn }]}
             >
               <Text style={styles.payBtnText}>
-                {mpesaMode === 'STK' ? 'Send STK Prompt' : 'Confirm Till Code'}
+                {mpesaMode === 'STK' ? 'Queue STK Push' : 'Save Till Hold'}
               </Text>
             </TouchableOpacity>
             <TouchableOpacity onPress={() => setMpesaModalVisible(false)} style={styles.cancelBtn}>
