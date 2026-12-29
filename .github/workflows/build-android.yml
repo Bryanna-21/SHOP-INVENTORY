@@ -36,14 +36,6 @@ jobs:
         working-directory: mobile
         run: npx expo prebuild --platform android --non-interactive
 
-      - name: Align Kotlin with Compose compiler
-        working-directory: mobile
-        run: |
-          if grep -RIl "1.9.24" android --include="*.gradle" --include="*.gradle.kts" --include="*.properties" | xargs -r sed -i "s/1.9.24/1.9.25/g"; then
-            echo "Updated Kotlin references to 1.9.25"
-          fi
-          grep -R "1.9.24" android --include="*.gradle" --include="*.gradle.kts" --include="*.properties" && exit 1 || true
-
       - name: Build Debug APK
         working-directory: mobile/android
         run: ./gradlew assembleDebug
