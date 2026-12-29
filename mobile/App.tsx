@@ -179,7 +179,7 @@ export default function App() {
     const status: SettlementStatus =
       method === 'CASH'
         ? 'CONFIRMED_LOCAL'
-        : method === 'MPESA_TILL'
+        : method === 'MANUAL_REF'
         ? 'UNVERIFIED_HOLD'
         : 'PENDING_SYNC';
 
@@ -456,7 +456,7 @@ export default function App() {
               onPress={() => setMpesaModalVisible(true)}
               style={[styles.payBtn, { backgroundColor: colors.mpesaBtn, opacity: total === 0 ? 0.4 : 1 }]}
             >
-              <Text style={styles.payBtnText}>M-PESA</Text>
+              <Text style={styles.payBtnText}>PROMPT</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -471,11 +471,11 @@ export default function App() {
               KES {analytics.totalRevenue.toLocaleString()}
             </Text>
             <Text style={{ color: colors.muted, fontSize: 12, marginTop: 4 }}>
-              Cash: KES {analytics.cashTotal.toLocaleString()}  •  M-Pesa: KES {analytics.mpesaTotal.toLocaleString()}
+              Cash: KES {analytics.cashTotal.toLocaleString()}  •  Prompt / Bank: KES {analytics.mpesaTotal.toLocaleString()}
             </Text>
             {analytics.unverifiedCount > 0 && (
               <Text style={{ color: colors.warn, fontSize: 12, fontWeight: '700' }}>
-                {analytics.unverifiedCount} M-Pesa Till payment(s) awaiting backend verification
+                {analytics.unverifiedCount} Prompt / Bank Till payment(s) awaiting backend verification
               </Text>
             )}
             <TouchableOpacity
@@ -704,11 +704,11 @@ export default function App() {
         </View>
       </Modal>
 
-      {/* M-Pesa Modal */}
+      {/* Prompt / Bank Modal */}
       <Modal visible={mpesaModalVisible} transparent animationType="slide">
         <View style={styles.modalBackdrop}>
           <View style={[styles.modalCard, { backgroundColor: colors.card, borderColor: colors.border }]}>
-            <Text style={[styles.modalTitle, { color: colors.text }]}>M-Pesa Payment</Text>
+            <Text style={[styles.modalTitle, { color: colors.text }]}>Send Payment Prompt</Text>
             <Text style={[styles.modalSub, { color: colors.muted }]}>
               Total Due: KES {total.toLocaleString()}
             </Text>
@@ -717,13 +717,13 @@ export default function App() {
               style={[styles.pillBtn, { borderColor: colors.border, marginBottom: 12, alignItems: 'center' }]}
             >
               <Text style={{ color: colors.text, fontWeight: '600' }}>
-                {mpesaMode === 'STK' ? 'Mode: STK Push (Tap for Till)' : 'Mode: Till Hold (Tap for STK)'}
+                {mpesaMode === 'STK' ? 'Mode: Auto Prompt (Tap for Ref)' : 'Mode: Manual Ref (Tap for Prompt)'}
               </Text>
             </TouchableOpacity>
             {mpesaMode === 'STK' ? (
               <TextInput
                 keyboardType="phone-pad"
-                placeholder="Customer Phone (07XXXXXXXX)"
+                placeholder="Phone (Safaricom / Airtel) or Ref"
                 placeholderTextColor={colors.muted}
                 value={mpesaPhone}
                 onChangeText={setMpesaPhone}
@@ -732,7 +732,7 @@ export default function App() {
             ) : (
               <TextInput
                 autoCapitalize="characters"
-                placeholder="M-Pesa Receipt Code"
+                placeholder="Prompt / Bank Receipt Code"
                 placeholderTextColor={colors.muted}
                 value={mpesaRef}
                 onChangeText={setMpesaRef}
@@ -742,14 +742,14 @@ export default function App() {
             <TouchableOpacity
               onPress={() =>
                 completeSale(
-                  mpesaMode === 'STK' ? 'MPESA_STK' : 'MPESA_TILL',
+                  mpesaMode === 'STK' ? 'PROMPT' : 'MANUAL_REF',
                   mpesaMode === 'STK' ? mpesaPhone : mpesaRef
                 )
               }
               style={[styles.payBtn, { backgroundColor: colors.mpesaBtn }]}
             >
               <Text style={styles.payBtnText}>
-                {mpesaMode === 'STK' ? 'Queue STK Push' : 'Save Till Hold'}
+                {mpesaMode === 'STK' ? 'Send Prompt' : 'Save Reference Hold'}
               </Text>
             </TouchableOpacity>
             <TouchableOpacity onPress={() => setMpesaModalVisible(false)} style={styles.cancelBtn}>
