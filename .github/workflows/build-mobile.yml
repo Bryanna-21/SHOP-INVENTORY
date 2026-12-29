@@ -7,6 +7,10 @@ on:
         description: "Optional backend URL (e.g. https://your-service.onrender.com)"
         required: false
         default: ""
+      shop_token:
+        description: "Optional X-Shop-Token"
+        required: false
+        default: ""
   push:
     branches: [main]
     paths:
@@ -28,8 +32,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "20"
-          cache: "npm"
-          cache-dependency-path: mobile/package-lock.json
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -38,11 +40,24 @@ jobs:
           java-version: "17"
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Typecheck (if tsconfig present)
+        run: |
+          if [ -f tsconfig.json ]; then
+            npx tsc --noEmit
+          fi
 
       - name: Export Expo Web bundle
         env:
+          EXPO_NO_TELEMETRY: "1"
           EXPO_PUBLIC_API_URL: ${{ github.event.inputs.api_url }}
+          EXPO_PUBLIC_SHOP_TOKEN: ${{ github.event.inputs.shop_token }}
         run: npx expo export --platform web --output-dir dist-web
 
       - name: Upload Web build artifact
@@ -50,24 +65,29 @@ jobs:
         with:
           name: shop-inventory-web
           path: mobile/dist-web
+          if-no-files-found: error
           retention-days: 7
 
       - name: Prebuild Android project if missing
+        env:
+          EXPO_NO_TELEMETRY: "1"
         run: |
           if [ ! -d "android" ]; then
-            npx expo prebuild --platform android --no-install
+            npx expo prebuild --platform android --non-interactive
           fi
 
       - name: Build Android debug APK
         env:
           EXPO_PUBLIC_API_URL: ${{ github.event.inputs.api_url }}
+          EXPO_PUBLIC_SHOP_TOKEN: ${{ github.event.inputs.shop_token }}
         run: |
           chmod +x android/gradlew
-          cd android && ./gradlew assembleDebug --no-daemon
+          (cd android && ./gradlew assembleDebug --no-daemon --stacktrace)
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: shop-inventory-android-debug-apk
           path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
           retention-days: 7
