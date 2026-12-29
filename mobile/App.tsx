@@ -465,7 +465,7 @@ export default function App() {
               <Text style={styles.payBtnText}>PROMPT</Text>
             </TouchableOpacity>
           </View>
-        </View>
+        </Animated.View>
       )}
 
       {/* TAB 2: TOTAL SALES */}
@@ -766,7 +766,6 @@ export default function App() {
         </View>
       </Modal>
     </SafeAreaView>
-      </Animated.View>
   );
 }
 
