@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { buildReceipt, formatReceiptText, triggerWebAutoPrint, type ReceiptPayload } from './src/receipt';
 import {
   StyleSheet,
   Text,
